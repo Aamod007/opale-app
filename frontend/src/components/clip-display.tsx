@@ -3,18 +3,19 @@
 import type { Clip } from "@prisma/client";
 import { Download, Loader2, Play } from "lucide-react";
 import { useEffect, useState } from "react";
-import { getClipPlayUrl } from "~/actions/generation";
+import { getClipDownloadUrl, getClipPlayUrl } from "~/actions/generation";
 import { Button } from "./ui/button";
 
 function ClipCard({ clip }: { clip: Clip }) {
   const [playUrl, setPlayUrl] = useState<string | null>(null);
   const [isLoadingUrl, setIsLoadingUrl] = useState(true);
+  const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
     async function fetchPlayUrl() {
       try {
         const result = await getClipPlayUrl(clip.id);
-        if (result.succes && result.url) {
+        if (result.success && result.url) {
           setPlayUrl(result.url);
         } else if (result.error) {
           console.error("Failed to get play url: " + result.error);
@@ -28,14 +29,26 @@ function ClipCard({ clip }: { clip: Clip }) {
     void fetchPlayUrl();
   }, [clip.id]);
 
-  const handleDownload = () => {
-    if (playUrl) {
-      const link = document.createElement("a");
-      link.href = playUrl;
-      link.style.display = "none";
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+  const handleDownload = async () => {
+    setDownloading(true);
+    try {
+      // Fetch a signed URL with Content-Disposition: attachment so the
+      // browser downloads the file instead of navigating to the video.
+      const result = await getClipDownloadUrl(clip.id);
+      if (result.success && result.url) {
+        const link = document.createElement("a");
+        link.href = result.url;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } else {
+        console.error("Failed to get download url: " + (result.error ?? ""));
+      }
+    } catch {
+      // ignore; button re-enables below
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -60,8 +73,17 @@ function ClipCard({ clip }: { clip: Clip }) {
         )}
       </div>
       <div className="flex flex-col gap-2">
-        <Button onClick={handleDownload} variant="outline" size="sm">
-          <Download className="mr-1.5 h-4 w-4" />
+        <Button
+          onClick={handleDownload}
+          variant="outline"
+          size="sm"
+          disabled={downloading}
+        >
+          {downloading ? (
+            <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+          ) : (
+            <Download className="mr-1.5 h-4 w-4" />
+          )}
           Download
         </Button>
       </div>

@@ -17,6 +17,7 @@ export default async function DashboardPage() {
           s3Key: true,
           displayName: true,
           status: true,
+          errorMessage: true,
           createdAt: true,
           _count: {
             select: {
@@ -38,6 +39,7 @@ export default async function DashboardPage() {
     s3Key: file.s3Key,
     filename: file.displayName ?? "Unkown filename",
     status: file.status,
+    errorMessage: file.errorMessage,
     clipsCount: file._count.clips,
     createdAt: file.createdAt,
   }));

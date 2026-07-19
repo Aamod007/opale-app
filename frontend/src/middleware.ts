@@ -6,6 +6,7 @@ const isPublicRoute = createRouteMatcher([
   "/sign-up(.*)",
   "/api/webhooks(.*)",
   "/api/inngest(.*)",
+  "/api/razorpay/webhook(.*)",
 ]);
 
 export default clerkMiddleware(async (auth, request) => {

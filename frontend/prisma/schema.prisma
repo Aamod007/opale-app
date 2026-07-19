@@ -42,7 +42,9 @@ model UploadedFile {
     displayName String?
     sourceUrl   String?
     uploaded    Boolean @default(false)
-    status      String  @default("queued") // processing, processed, no credits
+    status      String  @default("queued") // queued, processing, processed, no credits, failed
+    clipMode    String  @default("balanced") // balanced, question, story
+    errorMessage String?
     createdAt   DateTime @default(now())
     updatedAt   DateTime @updatedAt
 

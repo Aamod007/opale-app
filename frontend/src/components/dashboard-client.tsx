@@ -13,10 +13,15 @@ import {
   CardTitle,
 } from "./ui/card";
 import { Loader2, UploadCloud } from "lucide-react";
-import { useState } from "react";
+import { useState, useTransition } from "react";
 import { generateUploadUrl } from "~/actions/s3";
+import {
+  CLIP_MODES,
+  DEFAULT_CLIP_MODE,
+  type ClipMode,
+} from "~/schemas/clip-mode";
 import { toast } from "sonner";
-import { processVideo } from "~/actions/generation";
+import { processVideo, retryProcessing } from "~/actions/generation";
 import { importVideoFromUrl } from "~/actions/import";
 import { Input } from "./ui/input";
 import {
@@ -31,6 +36,12 @@ import { Badge } from "./ui/badge";
 import { useRouter } from "next/navigation";
 import { ClipDisplay } from "./clip-display";
 
+const clipModeLabels: Record<ClipMode, string> = {
+  balanced: "Balanced",
+  question: "Questions & Answers",
+  story: "Stories",
+};
+
 export function DashboardClient({
   uploadedFiles,
   clips,
@@ -40,6 +51,7 @@ export function DashboardClient({
     s3Key: string;
     filename: string;
     status: string;
+    errorMessage: string | null;
     clipsCount: number;
     createdAt: Date;
   }[];
@@ -47,15 +59,44 @@ export function DashboardClient({
 }) {
   const [files, setFiles] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [clipMode, setClipMode] = useState<ClipMode>(DEFAULT_CLIP_MODE);
   const [importUrl, setImportUrl] = useState("");
   const [importing, setImporting] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshing, startRefreshTransition] = useTransition();
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const router = useRouter();
 
-  const handleRefresh = async () => {
-    setRefreshing(true);
-    router.refresh();
-    setTimeout(() => setRefreshing(false), 600);
+  const handleRefresh = () => {
+    // useTransition tracks the actual refresh, so the spinner ends when the
+    // new server data has rendered rather than on an arbitrary timer.
+    startRefreshTransition(() => {
+      router.refresh();
+    });
+  };
+
+  const handleRetry = async (uploadedFileId: string) => {
+    setRetryingId(uploadedFileId);
+
+    try {
+      const { success, error } = await retryProcessing(uploadedFileId);
+
+      if (!success) throw new Error(error ?? "Failed to retry processing");
+
+      toast.success("Retry queued", {
+        description: "Your video has been requeued for processing.",
+      });
+
+      router.refresh();
+    } catch (error) {
+      toast.error("Retry failed", {
+        description:
+          error instanceof Error
+            ? error.message
+            : "There was a problem retrying. Please try again.",
+      });
+    } finally {
+      setRetryingId(null);
+    }
   };
 
   const handleDrop = (acceptedFiles: File[]) => {
@@ -72,6 +113,7 @@ export function DashboardClient({
       const { success, signedUrl, uploadedFileId } = await generateUploadUrl({
         filename: file.name,
         contentType: file.type,
+        clipMode,
       });
 
       if (!success) throw new Error("Failed to get upload URL");
@@ -85,9 +127,21 @@ export function DashboardClient({
       });
 
       if (!uploadResponse.ok)
-        throw new Error(`Upload filed with status: ${uploadResponse.status}`);
+        throw new Error(`Upload failed with status: ${uploadResponse.status}`);
 
-      await processVideo(uploadedFileId);
+      try {
+        await processVideo(uploadedFileId);
+      } catch {
+        // The file itself uploaded fine — queuing failed. It's marked
+        // 'failed' server-side, so the Retry button will work.
+        toast.error("Upload succeeded but queuing failed", {
+          description:
+            "Your video was uploaded but couldn't be queued. Use Retry in the queue below.",
+        });
+        setFiles([]);
+        router.refresh();
+        return;
+      }
 
       setFiles([]);
 
@@ -96,6 +150,8 @@ export function DashboardClient({
           "Your video has been scheduled for processing. Check the status below.",
         duration: 5000,
       });
+
+      router.refresh();
     } catch (error) {
       toast.error("Upload failed", {
         description:
@@ -114,6 +170,7 @@ export function DashboardClient({
     try {
       const { success, error } = await importVideoFromUrl({
         url: importUrl.trim(),
+        clipMode,
       });
 
       if (!success) throw new Error(error ?? "Failed to import video");
@@ -170,6 +227,28 @@ export function DashboardClient({
               </CardDescription>
             </CardHeader>
             <CardContent>
+              <div className="mb-6 space-y-2">
+                <p className="text-sm font-medium">Clip finding mode</p>
+                <div className="flex gap-2">
+                  {CLIP_MODES.map((mode) => (
+                    <Button
+                      key={mode}
+                      variant={clipMode === mode ? "default" : "outline"}
+                      size="sm"
+                      disabled={uploading || importing}
+                      onClick={() => setClipMode(mode)}
+                    >
+                      {clipModeLabels[mode]}
+                    </Button>
+                  ))}
+                </div>
+                <p className="text-muted-foreground text-sm">
+                  Balanced picks the best overall moments, Questions &amp;
+                  Answers focuses on Q&amp;A exchanges, and Stories favors
+                  complete emotional narratives.
+                </p>
+              </div>
+
               <Dropzone
                 onDrop={handleDrop}
                 accept={{ "video/mp4": [".mp4"] }}
@@ -290,27 +369,53 @@ export function DashboardClient({
                             <TableCell className="max-w-xs truncate font-medium">
                               {item.filename}
                             </TableCell>
-                            <TableCell className="text-muted-foreground text-sm">
+                            <TableCell
+                              className="text-muted-foreground text-sm"
+                              suppressHydrationWarning
+                            >
                               {new Date(item.createdAt).toLocaleDateString(
                                 "en-US",
                               )}
                             </TableCell>
                             <TableCell>
-                              {item.status === "queued" && (
-                                <Badge variant="outline">Queued</Badge>
-                              )}
-                              {item.status === "processing" && (
-                                <Badge variant="outline">Processing</Badge>
-                              )}
-                              {item.status === "processed" && (
-                                <Badge variant="outline">Processed</Badge>
-                              )}
-                              {item.status === "no credits" && (
-                                <Badge variant="destructive">No credits</Badge>
-                              )}
-                              {item.status === "failed" && (
-                                <Badge variant="destructive">Failed</Badge>
-                              )}
+                              <div className="flex items-center gap-2">
+                                {item.status === "queued" && (
+                                  <Badge variant="outline">Queued</Badge>
+                                )}
+                                {item.status === "processing" && (
+                                  <Badge variant="outline">Processing</Badge>
+                                )}
+                                {item.status === "processed" && (
+                                  <Badge variant="outline">Processed</Badge>
+                                )}
+                                {item.status === "no credits" && (
+                                  <Badge variant="destructive">
+                                    No credits
+                                  </Badge>
+                                )}
+                                {item.status === "failed" && (
+                                  <Badge
+                                    variant="destructive"
+                                    title={item.errorMessage ?? undefined}
+                                  >
+                                    Failed
+                                  </Badge>
+                                )}
+                                {(item.status === "failed" ||
+                                  item.status === "no credits") && (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={retryingId === item.id}
+                                    onClick={() => handleRetry(item.id)}
+                                  >
+                                    {retryingId === item.id && (
+                                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                    )}
+                                    Retry
+                                  </Button>
+                                )}
+                              </div>
                             </TableCell>
                             <TableCell>
                               {item.clipsCount > 0 ? (
@@ -341,7 +446,7 @@ export function DashboardClient({
               <CardTitle>My Clips</CardTitle>
               <CardDescription>
                 View and manage your generated clips here. Processing may take a
-                few minuntes.
+                few minutes.
               </CardDescription>
             </CardHeader>
             <CardContent>

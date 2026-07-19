@@ -2,6 +2,8 @@ import glob
 import json
 import pathlib
 import pickle
+import re
+import secrets
 import shutil
 import subprocess
 import time
@@ -20,6 +22,7 @@ try:
     import ffmpegcv
     import numpy as np
     from google import genai
+    from google.genai import errors as genai_errors
     import pysubs2
     from tqdm import tqdm
     import whisperx
@@ -31,6 +34,8 @@ except (ImportError, RuntimeError):
 class ProcessVideoRequest(BaseModel):
     s3_key: str
     source_url: Optional[str] = None
+    clip_mode: Optional[str] = "balanced"
+    max_clips: Optional[int] = None
 
 
 image = (modal.Image.from_registry(
@@ -61,6 +66,57 @@ volume = modal.Volume.from_name(
 mount_path = "/root/.cache/torch"
 
 auth_scheme = HTTPBearer()
+
+
+def run_ffmpeg(command: str, description: str):
+    """Run an ffmpeg command, surfacing stderr in logs and errors on failure."""
+    result = subprocess.run(command, shell=True,
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"ffmpeg failed ({description}), stderr: {result.stderr[-3000:]}")
+        raise RuntimeError(
+            f"ffmpeg failed ({description}) with code {result.returncode}: "
+            f"{result.stderr[-500:]}")
+    return result
+
+
+def parse_clip_moments(raw: Optional[str]) -> list:
+    """Parse Gemini's moments response into a list of {start, end} dicts.
+
+    Tolerates None (safety-blocked / empty responses), markdown fences, and
+    surrounding prose. Returns [] instead of raising on unparseable output.
+    """
+    if not raw:
+        print("Error: Gemini returned no text for identified moments")
+        return []
+
+    cleaned = raw.strip()
+    # Strip a markdown fence (```json or bare ```) if present
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1] if "\n" in cleaned else ""
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+    cleaned = cleaned.strip()
+
+    # Fall back to the first [...] block if there is surrounding prose
+    if not cleaned.startswith("["):
+        list_start = cleaned.find("[")
+        list_end = cleaned.rfind("]")
+        if list_start == -1 or list_end <= list_start:
+            print("Error: No JSON list found in identified moments response")
+            return []
+        cleaned = cleaned[list_start:list_end + 1]
+
+    try:
+        moments = json.loads(cleaned)
+    except json.JSONDecodeError as e:
+        print(f"Error: Failed to parse identified moments JSON: {e}")
+        return []
+
+    if not isinstance(moments, list):
+        print("Error: Identified moments is not a list")
+        return []
+    return moments
 
 
 def create_vertical_video(tracks, scores, pyframes_path, pyavi_path, audio_path, output_path, framerate=25):
@@ -118,6 +174,14 @@ def create_vertical_video(tracks, scores, pyframes_path, pyavi_path, audio_path,
             resized_height = int(img.shape[0] * scale)
             resized_image = cv2.resize(
                 img, (target_width, resized_height), interpolation=cv2.INTER_AREA)
+
+            if resized_height >= target_height:
+                # Input is taller than 9:16 — center-crop vertically instead of
+                # compositing onto a blurred background (center_y would go negative)
+                crop_y = (resized_height - target_height) // 2
+                vout.write(
+                    resized_image[crop_y:crop_y + target_height, :])
+                continue
 
             scale_for_bg = max(
                 target_width / img.shape[1], target_height / img.shape[0])
@@ -275,12 +339,10 @@ def process_clip(base_dir: str, original_video_path: str, s3_key: str, start_tim
     duration = end_time - start_time
     cut_command = (f"ffmpeg -i {original_video_path} -ss {start_time} -t {duration} "
                    f"{clip_segment_path}")
-    subprocess.run(cut_command, shell=True, check=True,
-                   capture_output=True, text=True)
+    run_ffmpeg(cut_command, f"cutting clip {clip_index} segment")
 
     extract_cmd = f"ffmpeg -i {clip_segment_path} -vn -acodec pcm_s16le -ar 16000 -ac 1 {audio_path}"
-    subprocess.run(extract_cmd, shell=True,
-                   check=True, capture_output=True)
+    run_ffmpeg(extract_cmd, f"extracting audio for clip {clip_index}")
 
     shutil.copy(clip_segment_path, base_dir / f"{clip_name}.mp4")
 
@@ -327,7 +389,7 @@ def process_clip(base_dir: str, original_video_path: str, s3_key: str, start_tim
         subtitle_output_path, os.environ["S3_BUCKET_NAME"], output_s3_key)
 
 
-@app.cls(gpu="T4", timeout=900, retries=0, scaledown_window=20, secrets=[modal.Secret.from_name("ai-podcast-clipper"), modal.Secret.from_name("ai-podcast-clipper-bucket")], volumes={mount_path: volume})
+@app.cls(gpu="T4", timeout=3600, retries=0, scaledown_window=20, secrets=[modal.Secret.from_name("ai-podcast-clipper"), modal.Secret.from_name("ai-podcast-clipper-bucket")], volumes={mount_path: volume})
 class AiPodcastClipper:
     @modal.enter()
     def load_model(self):
@@ -357,8 +419,8 @@ class AiPodcastClipper:
     def transcribe_video(self, base_dir: str, video_path: str) -> str:
         audio_path = base_dir / "audio.wav"
         extract_cmd = f"ffmpeg -i {video_path} -vn -acodec pcm_s16le -ar 16000 -ac 1 {audio_path}"
-        subprocess.run(extract_cmd, shell=True,
-                       check=True, capture_output=True)
+        run_ffmpeg(extract_cmd,
+                   "extracting audio for transcription (does the input have an audio stream?)")
 
         print("Starting transcription with WhisperX...")
         start_time = time.time()
@@ -366,10 +428,20 @@ class AiPodcastClipper:
         audio = whisperx.load_audio(str(audio_path))
         result = self.whisperx_model.transcribe(audio, batch_size=16)
 
+        # Use an alignment model matching the detected language; the English
+        # one is preloaded, others are loaded on demand.
+        detected_language = result.get("language", "en")
+        if detected_language == "en":
+            align_model, align_metadata = self.alignment_model, self.metadata
+        else:
+            print(f"Detected language '{detected_language}', loading alignment model")
+            align_model, align_metadata = whisperx.load_align_model(
+                language_code=detected_language, device="cuda")
+
         result = whisperx.align(
             result["segments"],
-            self.alignment_model,
-            self.metadata,
+            align_model,
+            align_metadata,
             audio,
             device="cuda",
             return_char_alignments=False
@@ -390,15 +462,23 @@ class AiPodcastClipper:
 
         return json.dumps(segments)
 
-    def identify_moments(self, transcript: dict):
-        response = self.gemini_client.models.generate_content(model="gemini-3.5-flash", contents="""
+    def identify_moments(self, transcript: dict, clip_mode: str = "balanced"):
+        criteria_by_mode = {
+            "balanced": """1. Question-and-answer exchanges or complete stories. Begin the clip with the question or story setup and conclude with the answer or payoff. A few sentences of lead-in for context are acceptable.
+    2. Hot takes and controversy: bold opinions, disagreements, or contrarian statements likely to spark debate.
+    3. Emotional and personal stories: vulnerable moments, struggles, wins, or emotional peaks.
+    4. Surprising facts and insights: counterintuitive claims, "aha" moments, or striking statistics.""",
+            "question": """1. Question-and-answer exchanges. Begin the clip with the question and conclude with the complete answer. A few sentences of lead-in for context are acceptable.
+    2. Interviewer prompts and responses: moments where the host prompts the guest and the guest gives a complete, engaging response.""",
+            "story": """1. Complete stories: begin with the setup, build through the tension, and conclude with the payoff or resolution.
+    2. Emotional narratives: vulnerable moments, struggles, wins, or emotional peaks told as a narrative.""",
+        }
+        criteria = criteria_by_mode[clip_mode]
+        prompt = """
     This is a podcast video transcript consisting of word, along with each words's start and end time. I am looking to create clips between a minimum of 30 and maximum of 60 seconds long. The clip should never exceed 60 seconds.
 
     Your task is to find and extract the most viral, engaging moments from the transcript. A moment qualifies if it matches ANY of the following:
-    1. Question-and-answer exchanges or complete stories. Begin the clip with the question or story setup and conclude with the answer or payoff. A few sentences of lead-in for context are acceptable.
-    2. Hot takes and controversy: bold opinions, disagreements, or contrarian statements likely to spark debate.
-    3. Emotional and personal stories: vulnerable moments, struggles, wins, or emotional peaks.
-    4. Surprising facts and insights: counterintuitive claims, "aha" moments, or striking statistics.
+    """ + criteria + """
 
     Each clip must be self-contained and fully understandable on its own, without the surrounding context. Prioritize the strongest and most engaging moments, since only the first few clips will be used.
 
@@ -414,81 +494,124 @@ class AiPodcastClipper:
 
     If there are no valid clips to extract, the output should be an empty list [], in JSON format. Also readable by json.loads() in Python.
 
-    The transcript is as follows:\n\n""" + str(transcript))
-        print(f"Identified moments response: ${response.text}")
-        return response.text
+    The transcript is as follows:\n\n""" + str(transcript)
+
+        # Transcription (the expensive GPU step) is already done by the time
+        # we get here, so ride out transient Gemini overload/rate-limit
+        # errors with backoff instead of failing the whole run. Fall back to
+        # an alternate model if the primary stays overloaded.
+        models_to_try = ["gemini-3.5-flash", "gemini-2.5-flash"]
+        retryable_codes = (429, 500, 503, 504)
+        backoffs = [10, 20, 40]
+        last_error = None
+        for model in models_to_try:
+            for attempt, wait in enumerate([*backoffs, None]):
+                try:
+                    response = self.gemini_client.models.generate_content(
+                        model=model, contents=prompt)
+                    print(f"Identified moments response: {response.text}")
+                    return response.text
+                except genai_errors.APIError as e:
+                    last_error = e
+                    if e.code not in retryable_codes:
+                        raise
+                    if wait is None:
+                        print(
+                            f"Gemini {e.code} on {model}: giving up on this model")
+                        break
+                    print(
+                        f"Gemini {e.code} on {model} (attempt {attempt + 1}), retrying in {wait}s")
+                    time.sleep(wait)
+        raise last_error
 
     @modal.fastapi_endpoint(method="POST")
     def process_video(self, request: ProcessVideoRequest, token: HTTPAuthorizationCredentials = Depends(auth_scheme)):
         s3_key = request.s3_key
 
-        if token.credentials != os.environ["AUTH_TOKEN"]:
+        if not secrets.compare_digest(token.credentials, os.environ["AUTH_TOKEN"]):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
                                 detail="Incorrect bearer token", headers={"WWW-Authenticate": "Bearer"})
+
+        # Keys are server-generated (<folder>/<uuid>.<ext>); reject anything
+        # else so the shared token can't be used to pull arbitrary bucket
+        # objects or produce weird output key names.
+        if not re.fullmatch(r"[A-Za-z0-9_\-]+/[A-Za-z0-9_\-]+\.[A-Za-z0-9]+", s3_key):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="Invalid s3_key format")
 
         run_id = str(uuid.uuid4())
         base_dir = pathlib.Path("/tmp") / run_id
         base_dir.mkdir(parents=True, exist_ok=True)
 
-        # Download video file
-        video_path = base_dir / "input.mp4"
-        if request.source_url:
-            parsed_url = urlparse(request.source_url)
-            if parsed_url.scheme not in ("http", "https"):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                                    detail="source_url must be an http or https URL")
+        try:
+            # Download video file
+            video_path = base_dir / "input.mp4"
+            if request.source_url:
+                parsed_url = urlparse(request.source_url)
+                if parsed_url.scheme not in ("http", "https"):
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                        detail="source_url must be an http or https URL")
 
-            print(f"Downloading video from URL: {request.source_url}")
-            ydl_opts = {
-                "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
-                "merge_output_format": "mp4",
-                "outtmpl": str(video_path),
-                "quiet": True,
-            }
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([request.source_url])
-            except Exception as e:
-                print(f"Failed to download video from URL: {e}")
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                                    detail=f"Failed to download video from source_url: {e}")
-        else:
-            s3_client = boto3.client("s3")
-            s3_client.download_file(
-                os.environ["S3_BUCKET_NAME"], s3_key, str(video_path))
+                print(f"Downloading video from URL: {request.source_url}")
+                ydl_opts = {
+                    "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
+                    "merge_output_format": "mp4",
+                    "outtmpl": str(video_path),
+                    "quiet": True,
+                    # A playlist URL would burn the whole 15-min container
+                    # timeout downloading videos we never process.
+                    "noplaylist": True,
+                    "playlist_items": "1",
+                    # Disable the generic extractor: it will happily fetch
+                    # arbitrary http(s) URLs from inside this container
+                    # (internal services, cloud metadata endpoints). Real
+                    # video sites all have dedicated extractors.
+                    "allowed_extractors": ["default", "-generic"],
+                }
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        ydl.download([request.source_url])
+                except Exception as e:
+                    print(f"Failed to download video from URL: {e}")
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                        detail=f"Failed to download video from source_url: {e}")
+            else:
+                s3_client = boto3.client("s3")
+                s3_client.download_file(
+                    os.environ["S3_BUCKET_NAME"], s3_key, str(video_path))
 
-        # 1. Transcription
-        transcript_segments_json = self.transcribe_video(base_dir, video_path)
-        transcript_segments = json.loads(transcript_segments_json)
+            # 1. Transcription
+            transcript_segments_json = self.transcribe_video(base_dir, video_path)
+            transcript_segments = json.loads(transcript_segments_json)
 
-        # 2. Identify moments for clips
-        print("Identifying clip moments")
-        identified_moments_raw = self.identify_moments(transcript_segments)
+            # 2. Identify moments for clips
+            clip_mode = request.clip_mode if request.clip_mode in ("balanced", "question", "story") else "balanced"
+            print(f"Identifying clip moments (mode: {clip_mode})")
+            identified_moments_raw = self.identify_moments(
+                transcript_segments, clip_mode)
 
-        cleaned_json_string = identified_moments_raw.strip()
-        if cleaned_json_string.startswith("```json"):
-            cleaned_json_string = cleaned_json_string[len("```json"):].strip()
-        if cleaned_json_string.endswith("```"):
-            cleaned_json_string = cleaned_json_string[:-len("```")].strip()
+            clip_moments = parse_clip_moments(identified_moments_raw)
 
-        clip_moments = json.loads(cleaned_json_string)
-        if not clip_moments or not isinstance(clip_moments, list):
-            print("Error: Identified moments is not a list")
-            clip_moments = []
+            print(clip_moments)
 
-        print(clip_moments)
-
-        # 3. Process clips
-        for index, moment in enumerate(clip_moments[:5]):
-            if "start" in moment and "end" in moment:
+            # 3. Process clips
+            limit = min(5, request.max_clips) if isinstance(
+                request.max_clips, int) and request.max_clips > 0 else 5
+            print(f"Clip limit: {limit}")
+            for index, moment in enumerate(clip_moments[:limit]):
+                start = moment.get("start") if isinstance(moment, dict) else None
+                end = moment.get("end") if isinstance(moment, dict) else None
+                if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end <= start:
+                    print(f"Skipping clip {index}: invalid start/end {moment!r}")
+                    continue
                 print("Processing clip" + str(index) + " from " +
-                      str(moment["start"]) + " to " + str(moment["end"]))
+                      str(start) + " to " + str(end))
                 process_clip(base_dir, video_path, s3_key,
-                             moment["start"], moment["end"], index, transcript_segments)
-
-        if base_dir.exists():
-            print(f"Cleaning up temp dir after {base_dir}")
-            shutil.rmtree(base_dir, ignore_errors=True)
+                             start, end, index, transcript_segments)
+        finally:
+            if base_dir.exists():
+                print(f"Cleaning up temp dir after {base_dir}")
+                shutil.rmtree(base_dir, ignore_errors=True)
 
 
 @app.local_entrypoint()

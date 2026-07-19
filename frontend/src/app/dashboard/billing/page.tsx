@@ -78,7 +78,7 @@ const plans: PricingPlan[] = [
   {
     title: "Large Pack",
     price: "₹5,999",
-    description: "Ideal for podcast studioes and agencies",
+    description: "Ideal for podcast studios and agencies",
     features: ["500 credits", "No expiration", "Download all clips"],
     buttonText: "Buy 500 credits",
     buttonVariant: "outline",
@@ -112,17 +112,25 @@ function PricingCard({ plan }: { plan: PricingPlan }) {
         prefill: { email: order.email },
         handler: (response: RazorpayCheckoutResponse) => {
           void (async () => {
-            const result = await verifyRazorpayPayment(response);
-            if (result.success) {
-              toast.success(
-                result.creditsAdded
-                  ? `Payment successful! ${result.creditsAdded} credits added.`
-                  : "Payment already processed.",
+            try {
+              const result = await verifyRazorpayPayment(response);
+              if (result.success) {
+                toast.success(
+                  result.creditsAdded
+                    ? `Payment successful! ${result.creditsAdded} credits added.`
+                    : "Payment already processed.",
+                );
+                router.push("/dashboard?success=true");
+                router.refresh();
+              } else {
+                toast.error(result.error ?? "Payment verification failed.");
+                setLoading(false);
+              }
+            } catch {
+              toast.error(
+                "Payment verification failed. If you were charged, contact support.",
               );
-              router.push("/dashboard?success=true");
-              router.refresh();
-            } else {
-              toast.error(result.error ?? "Payment verification failed.");
+              setLoading(false);
             }
           })();
         },
@@ -221,7 +229,7 @@ export default function BillingPage() {
             Buy Credits
           </h1>
           <p className="text-muted-foreground">
-            Purchase credits to generate more podcast clips. The more credtis
+            Purchase credits to generate more podcast clips. The more credits
             you buy, the better the value.
           </p>
         </div>
@@ -236,12 +244,11 @@ export default function BillingPage() {
       <div className="bg-muted/50 rounded-lg p-6">
         <h3 className="mb-4 text-lg font-semibold">How credits work</h3>
         <ul className="text-muted-foreground list-disc space-y-2 pl-5 text-sm">
-          <li>1 credit = 1 minute of podcast processing</li>
-          <li>
-            The program will create around 1 clip per 5 minutes of podcast
-          </li>
+          <li>1 credit = 1 generated clip</li>
+          <li>Up to 5 clips are generated per podcast, depending on how many
+            strong moments are found</li>
           <li>Credits never expire and can be used anytime</li>
-          <li>Longer podcasts require more credits based on duration</li>
+          <li>Credits are only spent for clips that are actually generated</li>
           <li>All packages are one-time purchases (not subscription)</li>
         </ul>
       </div>
