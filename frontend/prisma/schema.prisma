@@ -11,16 +11,29 @@ datasource db {
 }
 
 model User {
-    id               String  @id // Clerk user ID
-    email            String  @unique
-    credits          Int     @default(10)
-    stripeCustomerId String? @unique
+    id      String @id // Clerk user ID
+    email   String @unique
+    credits Int    @default(10)
 
     createdAt DateTime @default(now())
     updatedAt DateTime @default(now()) @updatedAt
 
-    uploadedFiles UploadedFile[]
-    clips         Clip[]
+    uploadedFiles    UploadedFile[]
+    clips            Clip[]
+    razorpayPayments RazorpayPayment[]
+}
+
+// One row per successful Razorpay payment. The primary key on the payment ID
+// makes crediting idempotent: a replayed verification can never credit twice.
+model RazorpayPayment {
+    id      String @id // razorpay_payment_id
+    orderId String @unique // razorpay_order_id
+    credits Int
+
+    createdAt DateTime @default(now())
+
+    user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+    userId String
 }
 
 model UploadedFile {
