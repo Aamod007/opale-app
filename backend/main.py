@@ -374,20 +374,23 @@ class AiPodcastClipper:
         response = self.gemini_client.models.generate_content(model="gemini-3.5-flash", contents="""
     This is a podcast video transcript consisting of word, along with each words's start and end time. I am looking to create clips between a minimum of 30 and maximum of 60 seconds long. The clip should never exceed 60 seconds.
 
-    Your task is to find and extract stories, or question and their corresponding answers from the transcript.
-    Each clip should begin with the question and conclude with the answer.
-    It is acceptable for the clip to include a few additional sentences before a question if it aids in contextualizing the question.
+    Your task is to find and extract the most viral, engaging moments from the transcript. A moment qualifies if it matches ANY of the following:
+    1. Question-and-answer exchanges or complete stories. Begin the clip with the question or story setup and conclude with the answer or payoff. A few sentences of lead-in for context are acceptable.
+    2. Hot takes and controversy: bold opinions, disagreements, or contrarian statements likely to spark debate.
+    3. Emotional and personal stories: vulnerable moments, struggles, wins, or emotional peaks.
+    4. Surprising facts and insights: counterintuitive claims, "aha" moments, or striking statistics.
+
+    Each clip must be self-contained and fully understandable on its own, without the surrounding context. Prioritize the strongest and most engaging moments, since only the first few clips will be used.
 
     Please adhere to the following rules:
     - Ensure that clips do not overlap with one another.
     - Start and end timestamps of the clips should align perfectly with the sentence boundaries in the transcript.
     - Only use the start and end timestamps provided in the input. modifying timestamps is not allowed.
     - Format the output as a list of JSON objects, each representing a clip with 'start' and 'end' timestamps: [{"start": seconds, "end": seconds}, ...clip2, clip3]. The output should always be readable by the python json.loads function.
-    - Aim to generate longer clips between 40-60 seconds, and ensure to include as much content from the context as viable.
+    - Clips must be 30-60 seconds; prefer longer clips in the 40-60 second range where possible, and include as much relevant context as viable.
 
     Avoid including:
     - Moments of greeting, thanking, or saying goodbye.
-    - Non-question and answer interactions.
 
     If there are no valid clips to extract, the output should be an empty list [], in JSON format. Also readable by json.loads() in Python.
 
