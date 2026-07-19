@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import time
 import uuid
+from typing import Optional
+from urllib.parse import urlparse
 import boto3
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -21,18 +23,29 @@ try:
     import pysubs2
     from tqdm import tqdm
     import whisperx
+    import yt_dlp
 except (ImportError, RuntimeError):
     pass
 
 
 class ProcessVideoRequest(BaseModel):
     s3_key: str
+    source_url: Optional[str] = None
 
 
 image = (modal.Image.from_registry(
     "nvidia/cuda:12.4.0-devel-ubuntu22.04", add_python="3.11")
-    .apt_install(["ffmpeg", "libgl1-mesa-glx", "wget", "libcudnn8", "libcudnn8-dev", "build-essential", "clang", "pkg-config", "libavformat-dev", "libavcodec-dev", "libavdevice-dev", "libavutil-dev", "libswscale-dev", "libswresample-dev", "libavfilter-dev"])
+    .apt_install(["ffmpeg", "libgl1-mesa-glx", "wget", "curl", "unzip", "git", "libcudnn8", "libcudnn8-dev", "build-essential", "clang", "pkg-config", "libavformat-dev", "libavcodec-dev", "libavdevice-dev", "libavutil-dev", "libswscale-dev", "libswresample-dev", "libavfilter-dev"])
     .pip_install_from_requirements("requirements.txt")
+    .pip_install("yt-dlp", "bgutil-ytdlp-pot-provider")
+    .run_commands(["curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh"])
+    # Node.js + bgutil PO token provider server: generates YouTube "proof of
+    # origin" tokens so downloads from datacenter IPs pass the bot check
+    .run_commands([
+        "curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs",
+        "git clone --single-branch --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /bgutil",
+        "cd /bgutil/server && npm ci && npx tsc",
+    ])
     .run_commands(["mkdir -p /usr/share/fonts/truetype/custom",
                    "wget -O /usr/share/fonts/truetype/custom/Anton-Regular.ttf https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf",
                    "fc-cache -f -v"])
@@ -334,6 +347,13 @@ class AiPodcastClipper:
         self.gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
         print("Created gemini client...")
 
+        # Start the bgutil PO token provider server (port 4416); the yt-dlp
+        # plugin auto-discovers it and attaches tokens to YouTube requests
+        print("Starting bgutil PO token provider...")
+        self.pot_provider = subprocess.Popen(
+            ["node", "build/main.js"], cwd="/bgutil/server")
+        print("Started bgutil PO token provider...")
+
     def transcribe_video(self, base_dir: str, video_path: str) -> str:
         audio_path = base_dir / "audio.wav"
         extract_cmd = f"ffmpeg -i {video_path} -vn -acodec pcm_s16le -ar 16000 -ac 1 {audio_path}"
@@ -412,9 +432,30 @@ class AiPodcastClipper:
 
         # Download video file
         video_path = base_dir / "input.mp4"
-        s3_client = boto3.client("s3")
-        s3_client.download_file(
-            os.environ["S3_BUCKET_NAME"], s3_key, str(video_path))
+        if request.source_url:
+            parsed_url = urlparse(request.source_url)
+            if parsed_url.scheme not in ("http", "https"):
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail="source_url must be an http or https URL")
+
+            print(f"Downloading video from URL: {request.source_url}")
+            ydl_opts = {
+                "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
+                "merge_output_format": "mp4",
+                "outtmpl": str(video_path),
+                "quiet": True,
+            }
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([request.source_url])
+            except Exception as e:
+                print(f"Failed to download video from URL: {e}")
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail=f"Failed to download video from source_url: {e}")
+        else:
+            s3_client = boto3.client("s3")
+            s3_client.download_file(
+                os.environ["S3_BUCKET_NAME"], s3_key, str(video_path))
 
         # 1. Transcription
         transcript_segments_json = self.transcribe_video(base_dir, video_path)

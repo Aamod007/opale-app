@@ -17,6 +17,8 @@ import { useState } from "react";
 import { generateUploadUrl } from "~/actions/s3";
 import { toast } from "sonner";
 import { processVideo } from "~/actions/generation";
+import { importVideoFromUrl } from "~/actions/import";
+import { Input } from "./ui/input";
 import {
   Table,
   TableBody,
@@ -45,6 +47,8 @@ export function DashboardClient({
 }) {
   const [files, setFiles] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [importUrl, setImportUrl] = useState("");
+  const [importing, setImporting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const router = useRouter();
 
@@ -99,6 +103,39 @@ export function DashboardClient({
       });
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleImport = async () => {
+    if (!importUrl.trim()) return;
+
+    setImporting(true);
+
+    try {
+      const { success, error } = await importVideoFromUrl({
+        url: importUrl.trim(),
+      });
+
+      if (!success) throw new Error(error ?? "Failed to import video");
+
+      setImportUrl("");
+
+      toast.success("Video import started", {
+        description:
+          "Your video has been scheduled for processing. Check the status below.",
+        duration: 5000,
+      });
+
+      router.refresh();
+    } catch (error) {
+      toast.error("Import failed", {
+        description:
+          error instanceof Error
+            ? error.message
+            : "There was a problem importing your video. Please try again.",
+      });
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -187,6 +224,38 @@ export function DashboardClient({
                     "Upload and Generate Clips"
                   )}
                 </Button>
+              </div>
+
+              <div className="mt-6 border-t pt-6">
+                <div className="space-y-1 text-sm">
+                  <p className="font-medium">Or import from a URL</p>
+                  <p className="text-muted-foreground">
+                    Paste a link to an online video (e.g. YouTube) and
+                    we&apos;ll fetch it for you
+                  </p>
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <Input
+                    type="url"
+                    placeholder="https://www.youtube.com/watch?v=..."
+                    value={importUrl}
+                    onChange={(e) => setImportUrl(e.target.value)}
+                    disabled={importing}
+                  />
+                  <Button
+                    disabled={importUrl.trim().length === 0 || importing}
+                    onClick={handleImport}
+                  >
+                    {importing ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Importing...
+                      </>
+                    ) : (
+                      "Import & Generate Clips"
+                    )}
+                  </Button>
+                </div>
               </div>
 
               {uploadedFiles.length > 0 && (

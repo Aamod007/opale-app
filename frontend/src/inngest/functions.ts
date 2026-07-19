@@ -20,7 +20,7 @@ export const processVideo = inngest.createFunction(
     };
 
     try {
-      const { userId, credits, s3Key } = await step.run(
+      const { userId, credits, s3Key, sourceUrl } = await step.run(
         "check-credits",
         async () => {
           const uploadedFile = await db.uploadedFile.findUniqueOrThrow({
@@ -35,6 +35,7 @@ export const processVideo = inngest.createFunction(
                 },
               },
               s3Key: true,
+              sourceUrl: true,
             },
           });
 
@@ -42,6 +43,7 @@ export const processVideo = inngest.createFunction(
             userId: uploadedFile.user.id,
             credits: uploadedFile.user.credits,
             s3Key: uploadedFile.s3Key,
+            sourceUrl: uploadedFile.sourceUrl,
           };
         },
       );
@@ -58,14 +60,23 @@ export const processVideo = inngest.createFunction(
           });
         });
 
-        await step.fetch(env.PROCESS_VIDEO_ENDPOINT, {
+        const response = await step.fetch(env.PROCESS_VIDEO_ENDPOINT, {
           method: "POST",
-          body: JSON.stringify({ s3_key: s3Key }),
+          body: JSON.stringify({
+            s3_key: s3Key,
+            source_url: sourceUrl ?? undefined,
+          }),
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${env.PROCESS_VIDEO_ENDPOINT_AUTH}`,
           },
         });
+
+        if (!response.ok) {
+          throw new Error(
+            `Backend processing failed with status ${response.status}`,
+          );
+        }
 
         const { clipsFound } = await step.run(
           "create-clips-in-db",
